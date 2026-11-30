@@ -1,0 +1,7 @@
+{
+  "name": "carniceros-fc-free-notification-poller",
+  "private": true,
+  "description": "Free five-minute FCM polling worker for the public Carniceros FC app.",
+  "engines": { "node": "22" },
+  "dependencies": { "firebase-admin": "^13.4.0" }
+}
