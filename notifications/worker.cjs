@@ -1,8 +1,10 @@
 const admin = require('firebase-admin');
+const fs = require('node:fs/promises');
+const path = require('node:path');
 
 const projectId = 'carniceros-fc-stats';
 const seasonPath = 'carniceros_data/season_2026_2027';
-const statePath = 'carniceros_data/_notification_state';
+const stateFilePath = path.join(__dirname, 'state.json');
 const liveCollection = 'carniceros_live_sessions';
 const otaUrl = 'https://carniceros-fc-stats.web.app/ota.json';
 const ckanUrl = 'https://datos.madrid.es/api/3/action/package_show?id=211549-0-juegos-deportivos-actual';
@@ -93,16 +95,19 @@ function projectSeason(season = {}) {
     matches: Object.fromEntries((season.matches || []).map((item) => [item.id, {
       id: item.id, jornada: item.jornada, rival: item.rival,
       carnicerosScore: item.carnicerosScore ?? null, rivalScore: item.rivalScore ?? null,
-      date: item.date, time: item.time, estado: item.estado,
+      date: item.date, time: item.time, estado: item.estado, home: item.home,
+      fieldNumber: item.fieldNumber, location: item.location, venueKey: item.venueKey,
+      kit: item.kit, rivalKit: item.rivalKit, observaciones: item.observaciones,
     }])),
     fixtures: Object.fromEntries(Object.entries(season.leagueFixtures || {}).flatMap(([jornada, fixtures]) =>
       (fixtures || []).map((item) => [item.id, {
         ...item, jornada: item.jornada || Number(jornada),
       }]))),
-    players: (season.players || []).map(({ id, displayName, fullName, type, position, dorsal }) => ({ id, displayName, fullName, type, position, dorsal })),
+    players: (season.players || []).map(({ id, displayName, fullName, type, position, dorsal, foot, isCaptain }) => ({ id, displayName, fullName, type, position, dorsal, foot, isCaptain })),
     stats: Object.fromEntries(Object.entries(season.stats || {}).map(([key, item]) => [key, {
       goals: Number(item?.goals || 0), assists: Number(item?.assists || 0), played: Boolean(item?.played),
     }])),
+    competitionInfo: season.competitionInfo || null,
   };
 }
 
@@ -111,12 +116,20 @@ async function notifySeasonChanges(previous, current) {
   const results = [];
   for (const [id, match] of Object.entries(current.matches)) {
     const old = previous.matches?.[id];
-    if (!old || match.carnicerosScore == null || match.rivalScore == null) continue;
-    if (old.carnicerosScore === match.carnicerosScore && old.rivalScore === match.rivalScore) continue;
-    results.push({
+    if (!old) continue;
+    const scoreChanged = match.carnicerosScore != null && match.rivalScore != null
+      && (old.carnicerosScore !== match.carnicerosScore || old.rivalScore !== match.rivalScore);
+    if (scoreChanged) results.push({
       title: old.carnicerosScore == null ? 'Resultado final · Carniceros FC' : 'Resultado corregido · Carniceros FC',
       body: `Carniceros FC ${match.carnicerosScore}–${match.rivalScore} ${match.rival} · Jornada ${match.jornada}`,
       data: { type: old.carnicerosScore == null ? 'result' : 'result_corrected', matchId: id },
+    });
+    const scheduleChanged = ['date', 'time', 'estado', 'home', 'fieldNumber', 'location', 'venueKey', 'kit', 'rivalKit', 'observaciones']
+      .some((field) => old[field] !== match[field]);
+    if (scheduleChanged) results.push({
+      title: `Partido actualizado · Jornada ${match.jornada}`,
+      body: `${match.home ? 'En casa' : 'Fuera'} · ${match.rival} · ${match.date || ''} ${match.time || ''} · ${match.location || ''}`.trim(),
+      data: { type: 'match_schedule', matchId: id },
     });
   }
   for (const [id, fixture] of Object.entries(current.fixtures)) {
@@ -142,6 +155,9 @@ async function notifySeasonChanges(previous, current) {
 
   if (previous.players?.length && JSON.stringify(previous.players) !== JSON.stringify(current.players)) {
     results.push({ title: 'Plantilla actualizada', body: 'La plantilla de Carniceros FC ha cambiado.', data: { type: 'roster' } });
+  }
+  if (previous.competitionInfo && JSON.stringify(previous.competitionInfo) !== JSON.stringify(current.competitionInfo)) {
+    results.push({ title: 'Información de la competición actualizada', body: 'Hay nuevos datos municipales. Abre la app para consultarlos.', data: { type: 'competition_info' } });
   }
   const changedStat = Object.keys(current.stats).find((key) => {
     const old = previous.stats?.[key] || { goals: 0, assists: 0 };
@@ -197,36 +213,21 @@ async function checkExternalUpdates(state, initialized) {
   return next;
 }
 
-async function closeExpiredSessions(snapshot, now) {
-  const batch = db.batch();
-  let count = 0;
-  for (const doc of snapshot.docs) {
-    const data = doc.data();
-    if (['finished', 'closed', 'auto_closed'].includes(data.status)) continue;
-    const deadline = typeof data.autoCloseAt === 'number'
-      ? data.autoCloseAt
-      : typeof data.startedAt === 'number'
-        ? data.startedAt + 122 * 60 * 1000
-        : Number(data.updatedAt || data.createdAt || now) + 72 * 60 * 1000;
-    if (deadline > now) continue;
-    batch.update(doc.ref, { status: 'auto_closed', startedAt: null, leftAt: null, autoCloseAt: null, closedAt: deadline, closeReason: 'idle_timeout', updatedAt: now });
-    count++;
-  }
-  if (count) await batch.commit();
-}
-
 async function main() {
-  const stateRef = db.doc(statePath);
+  let state = {};
+  try {
+    state = JSON.parse(await fs.readFile(stateFilePath, 'utf8'));
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
   const deletionCutoff = Date.now() - 30 * 24 * 60 * 60 * 1000;
-  const [stateSnapshot, activeSessions, recentSessions, seasonSnapshot] = await Promise.all([
-    stateRef.get(),
+  const [activeSessions, recentSessions, seasonSnapshot] = await Promise.all([
     db.collection(liveCollection).where('status', 'in', ['ready', 'live', 'paused', 'halftime', 'fulltime']).limit(400).get(),
     db.collection(liveCollection).where('updatedAt', '>=', deletionCutoff).limit(400).get(),
     db.doc(seasonPath).get(),
   ]);
   const sessionDocs = new Map([...activeSessions.docs, ...recentSessions.docs].map((item) => [item.id, item]));
   const liveDocs = [...sessionDocs.values()];
-  const state = stateSnapshot.data() || {};
   const initialized = Boolean(state.workerInitialized);
   const previousLive = state.live || {};
   const currentLiveData = projectLive(liveDocs.map((item) => ({ ...item.data(), sessionId: item.id })));
@@ -238,15 +239,14 @@ async function main() {
   await notifySeasonChanges(previousSeason, season);
   const external = await checkExternalUpdates(state, initialized);
 
-  await stateRef.set({
+  await fs.writeFile(stateFilePath, JSON.stringify({
     workerInitialized: true,
     live: currentLive,
     seasonSnapshot: JSON.stringify(season),
     ...external,
     workerCheckedAt: Date.now(),
-  }, { merge: true });
+  }));
 
-  await closeExpiredSessions({ docs: liveDocs }, Date.now());
   console.log(`Notification poll completed: ${liveDocs.length} live or recent registrations; ${Object.keys(season.fixtures).length} league fixtures.`);
 }
 
