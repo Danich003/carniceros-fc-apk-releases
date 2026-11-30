@@ -8,8 +8,7 @@ const otaUrl = 'https://carniceros-fc-stats.web.app/ota.json';
 const ckanUrl = 'https://datos.madrid.es/api/3/action/package_show?id=211549-0-juegos-deportivos-actual';
 const teamName = 'Carniceros FC';
 
-const credential = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT || '{}');
-admin.initializeApp({ credential: admin.credential.cert(credential), projectId });
+admin.initializeApp({ credential: admin.credential.applicationDefault(), projectId });
 const db = admin.firestore();
 
 async function send(topic, title, body, data = {}) {
