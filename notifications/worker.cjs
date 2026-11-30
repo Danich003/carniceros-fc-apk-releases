@@ -45,7 +45,7 @@ function projectLive(sessions) {
   for (const session of sessions) {
     const events = Array.isArray(session.events) ? session.events : [];
     output[session.sessionId] = {
-      matchId: session.matchId || '', rival: session.rival || 'el rival',
+      matchId: session.matchId || '', rival: session.rival || 'el rival', updatedAt: Number(session.updatedAt || 0),
       events: Object.fromEntries(events.filter((event) => event?.id).map((event) => [event.id, {
         ...event, history: undefined,
       }])),
@@ -54,7 +54,7 @@ function projectLive(sessions) {
   return output;
 }
 
-async function notifyLiveChanges(prior, current, initialized) {
+async function notifyLiveChanges(prior, current, initialized, deletionCutoff) {
   if (!initialized) return;
   const sent = new Set();
   for (const [sessionId, session] of Object.entries(current)) {
@@ -73,6 +73,7 @@ async function notifyLiveChanges(prior, current, initialized) {
     }
   }
   for (const [sessionId, old] of Object.entries(prior)) {
+    if (!current[sessionId] && Number(old.updatedAt || 0) < deletionCutoff) continue;
     const session = current[sessionId];
     const events = session?.events || {};
     const currentEvents = Object.values(events);
@@ -216,18 +217,24 @@ async function closeExpiredSessions(snapshot, now) {
 
 async function main() {
   const stateRef = db.doc(statePath);
-  const [stateSnapshot, liveSnapshot, seasonSnapshot] = await Promise.all([
-    stateRef.get(), db.collection(liveCollection).get(), db.doc(seasonPath).get(),
+  const deletionCutoff = Date.now() - 30 * 24 * 60 * 60 * 1000;
+  const [stateSnapshot, activeSessions, recentSessions, seasonSnapshot] = await Promise.all([
+    stateRef.get(),
+    db.collection(liveCollection).where('status', 'in', ['ready', 'live', 'paused', 'halftime', 'fulltime']).limit(400).get(),
+    db.collection(liveCollection).where('updatedAt', '>=', deletionCutoff).limit(400).get(),
+    db.doc(seasonPath).get(),
   ]);
+  const sessionDocs = new Map([...activeSessions.docs, ...recentSessions.docs].map((item) => [item.id, item]));
+  const liveDocs = [...sessionDocs.values()];
   const state = stateSnapshot.data() || {};
   const initialized = Boolean(state.workerInitialized);
   const previousLive = state.live || {};
-  const currentLiveData = projectLive(liveSnapshot.docs.map((item) => ({ ...item.data(), sessionId: item.id })));
+  const currentLiveData = projectLive(liveDocs.map((item) => ({ ...item.data(), sessionId: item.id })));
   const currentLive = JSON.parse(JSON.stringify(currentLiveData));
   const season = JSON.parse(JSON.stringify(projectSeason(seasonSnapshot.data() || {})));
   const previousSeason = safeJSON(state.seasonSnapshot);
 
-  await notifyLiveChanges(previousLive, currentLive, initialized);
+  await notifyLiveChanges(previousLive, currentLive, initialized, deletionCutoff);
   await notifySeasonChanges(previousSeason, season);
   const external = await checkExternalUpdates(state, initialized);
 
@@ -239,8 +246,8 @@ async function main() {
     workerCheckedAt: Date.now(),
   }, { merge: true });
 
-  await closeExpiredSessions(liveSnapshot, Date.now());
-  console.log(`Notification poll completed: ${liveSnapshot.size} live registrations; ${Object.keys(season.fixtures).length} league fixtures.`);
+  await closeExpiredSessions({ docs: liveDocs }, Date.now());
+  console.log(`Notification poll completed: ${liveDocs.length} live or recent registrations; ${Object.keys(season.fixtures).length} league fixtures.`);
 }
 
 main().catch((error) => {
