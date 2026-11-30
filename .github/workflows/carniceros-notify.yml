@@ -1,0 +1,47 @@
+name: Send Carniceros FC notifications
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: carniceros-fc-notification-poller
+  cancel-in-progress: false
+
+jobs:
+  poll:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore notification comparison state
+        uses: actions/cache/restore@v4
+        with:
+          path: notifications/state.json
+          key: carniceros-notification-state-${{ github.run_id }}
+          restore-keys: carniceros-notification-state-
+      - name: Authenticate to Google Cloud using workload identity
+        uses: google-github-actions/auth@v2
+        with:
+          project_id: carniceros-fc-stats
+          workload_identity_provider: projects/702266504218/locations/global/workloadIdentityPools/carniceros-github-actions/providers/notify-worker
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install worker dependencies
+        working-directory: notifications
+        run: npm install --omit=dev --no-audit --no-fund
+      - name: Check data and send changed notifications
+        working-directory: notifications
+        run: node worker.cjs
+      - name: Save notification comparison state
+        if: success()
+        uses: actions/cache/save@v4
+        with:
+          path: notifications/state.json
+          key: carniceros-notification-state-${{ github.run_id }}
