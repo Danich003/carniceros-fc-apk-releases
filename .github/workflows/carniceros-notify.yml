@@ -29,6 +29,7 @@ jobs:
         uses: google-github-actions/auth@v2
         with:
           project_id: carniceros-fc-stats
+          service_account: carniceros-fc-notifier@carniceros-fc-stats.iam.gserviceaccount.com
           workload_identity_provider: projects/702266504218/locations/global/workloadIdentityPools/carniceros-github-actions/providers/notify-worker
       - uses: actions/setup-node@v4
         with:
