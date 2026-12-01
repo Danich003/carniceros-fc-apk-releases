@@ -2,8 +2,16 @@ name: Send Carniceros FC notifications
 
 on:
   schedule:
-    - cron: '*/5 * * * *'
+    - cron: '2-59/5 * * * *'
   workflow_dispatch:
+    inputs:
+      mode:
+        description: Operation
+        type: choice
+        default: validate
+        options:
+          - validate
+          - poll
 
 permissions:
   contents: read
@@ -20,11 +28,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Restore notification comparison state
+        if: github.event_name == 'schedule' || inputs.mode == 'poll'
         uses: actions/cache/restore@v4
         with:
           path: notifications/state.json
-          key: carniceros-notification-state-${{ github.run_id }}
-          restore-keys: carniceros-notification-state-
+          key: carniceros-notification-state-v2-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: carniceros-notification-state-v2-
       - name: Authenticate to Google Cloud using workload identity
         uses: google-github-actions/auth@v2
         with:
@@ -38,11 +47,16 @@ jobs:
         working-directory: notifications
         run: npm install --omit=dev --no-audit --no-fund
       - name: Check data and send changed notifications
+        if: github.event_name == 'schedule' || inputs.mode == 'poll'
         working-directory: notifications
         run: node worker.cjs
+      - name: Validate FCM credentials without delivery
+        if: github.event_name == 'workflow_dispatch' && inputs.mode == 'validate'
+        working-directory: notifications
+        run: node worker.cjs --validate-fcm
       - name: Save notification comparison state
-        if: success()
+        if: always() && (github.event_name == 'schedule' || inputs.mode == 'poll') && hashFiles('notifications/state.json') != ''
         uses: actions/cache/save@v4
         with:
           path: notifications/state.json
-          key: carniceros-notification-state-${{ github.run_id }}
+          key: carniceros-notification-state-v2-${{ github.run_id }}-${{ github.run_attempt }}

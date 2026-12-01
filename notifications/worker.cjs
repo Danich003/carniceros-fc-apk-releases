@@ -9,17 +9,19 @@ const liveCollection = 'carniceros_live_sessions';
 const otaUrl = 'https://carniceros-fc-stats.web.app/ota.json';
 const ckanUrl = 'https://datos.madrid.es/api/3/action/package_show?id=211549-0-juegos-deportivos-actual';
 const teamName = 'Carniceros FC';
+const halfDuration = 25 * 60 * 1000;
+const liveTopic = 'carniceros_live';
 
 admin.initializeApp({ credential: admin.credential.applicationDefault(), projectId });
 const db = admin.firestore();
 
-async function send(topic, title, body, data = {}) {
+async function send(topic, title, body, data = {}, { validateOnly = false, tag } = {}) {
   return admin.messaging().send({
     topic,
     notification: { title, body },
     data: Object.fromEntries(Object.entries(data).map(([key, value]) => [key, String(value)])),
-    android: { priority: 'high', notification: { channelId: 'carniceros_avisos', sound: 'default' } },
-  });
+    android: { priority: 'high', notification: { channelId: 'carniceros_avisos', sound: 'default', ...(tag ? { tag } : {}) } },
+  }, validateOnly);
 }
 
 function safeJSON(value) {
@@ -43,49 +45,111 @@ function eventMessage(event, events, rival, type) {
 }
 
 function projectLive(sessions) {
-  const output = {};
-  for (const session of sessions) {
-    const events = Array.isArray(session.events) ? session.events : [];
-    output[session.sessionId] = {
-      matchId: session.matchId || '', rival: session.rival || 'el rival', updatedAt: Number(session.updatedAt || 0),
-      events: Object.fromEntries(events.filter((event) => event?.id).map((event) => [event.id, {
-        ...event, history: undefined,
-      }])),
-    };
-  }
-  return output;
+  const index = (events) => Object.fromEntries(
+    (Array.isArray(events) ? events : []).filter((event) => event?.id).map((event) => [event.id, event]),
+  );
+  return Object.fromEntries(sessions.map((session) => [session.sessionId, {
+    ...session,
+    rival: session.rival || 'el rival',
+    events: index(session.events),
+    actions: index(session.actions),
+  }]));
 }
 
-async function notifyLiveChanges(prior, current, initialized, deletionCutoff) {
-  if (!initialized) return;
-  const sent = new Set();
-  for (const [sessionId, session] of Object.entries(current)) {
-    const old = prior[sessionId] || { events: {} };
-    const events = session.events || {};
-    const activeEvents = Object.values(events);
-    for (const [eventId, event] of Object.entries(events)) {
-      const oldEvent = old.events?.[eventId];
-      if (oldEvent && Number(event.revision || 0) <= Number(oldEvent.revision || 0)) continue;
-      const type = event.status === 'cancelled' ? 'cancelled' : oldEvent ? 'corrected' : 'goal';
-      const [title, body] = eventMessage(event, activeEvents, session.rival, type);
-      await send('carniceros_live', title, `${body} · J${Number(String(session.matchId).replace(/^j/i, '')) || ''}`, {
-        type: `goal_${type}`, matchId: session.matchId, eventId, revision: event.revision || 0,
-      });
-      sent.add(`${sessionId}:${eventId}`);
+function liveCheckpoint(current) {
+  const compact = (events) => Object.fromEntries(Object.values(events).map((event) => [event.id, {
+    revision: event.revision || 0, status: event.status, side: event.side,
+    type: event.type, phase: event.phase, minute: event.minute, updatedAt: event.updatedAt,
+  }]));
+  return Object.fromEntries(Object.entries(current).map(([id, session]) => [id, {
+    events: compact(session.events),
+    actions: compact(session.actions),
+    phaseStartedAt: session.phaseStartedAt,
+    phaseEndedAt: session.phaseEndedAt,
+  }]));
+}
+
+function actionMessage(action, type, rival) {
+  const label = { yellow_card: 'Tarjeta amarilla', red_card: 'Tarjeta roja', injury: 'Retirada por lesión' }[action.type] || 'Acción';
+  const prefix = { cancelled: 'Acción anulada', corrected: 'Acción corregida', deleted: 'Acción eliminada' }[type];
+  return [
+    prefix ? `${prefix} · ${label}` : `${label} · ${teamName}`,
+    [action.playerName, `${action.minute || 0}′ · ${action.phase || 1}ª parte`, rival].filter(Boolean).join(' · '),
+  ];
+}
+
+function markHalfDeadlines(session, old, now) {
+  session.phaseStartedAt = { ...old.phaseStartedAt, ...session.phaseStartedAt };
+  session.phaseEndedAt = { ...old.phaseEndedAt, ...session.phaseEndedAt };
+  const phase = session.phase === 2 ? 2 : 1;
+  if (session.status === 'live' && typeof session.startedAt === 'number') {
+    session.phaseStartedAt[phase] ||= session.startedAt;
+    const saved = Number(session.elapsedByPhase?.[phase] ?? session.elapsedSeconds ?? 0);
+    const deadline = session.startedAt + Math.max(0, halfDuration - saved * 1000);
+    if (now >= deadline) session.phaseEndedAt[phase] ||= deadline;
+  }
+  for (const part of [1, 2]) {
+    if (Number(session.elapsedByPhase?.[part]) >= halfDuration / 1000) {
+      session.phaseEndedAt[part] ||= session.updatedAt;
     }
   }
-  for (const [sessionId, old] of Object.entries(prior)) {
-    if (!current[sessionId] && Number(old.updatedAt || 0) < deletionCutoff) continue;
-    const session = current[sessionId];
-    const events = session?.events || {};
-    const currentEvents = Object.values(events);
-    const rival = session?.rival || old.rival || 'el rival';
-    for (const [eventId, oldEvent] of Object.entries(old.events || {})) {
-      if (events[eventId] || sent.has(`${sessionId}:${eventId}`)) continue;
-      const [title, body] = eventMessage(oldEvent, currentEvents, rival, 'deleted');
-      await send('carniceros_live', title, `${body} · El registro se ha actualizado.`, {
-        type: 'goal_deleted', matchId: session?.matchId || old.matchId || '', eventId,
-      });
+}
+
+async function notifyLiveChanges(prior, current, initialized, deliver, now) {
+  for (const [sessionId, session] of Object.entries(current)) {
+    const old = prior[sessionId] || {};
+    markHalfDeadlines(session, old, now);
+    if (!initialized) continue;
+
+    const notices = [];
+    const goals = Object.values(session.events);
+    const jornada = session.jornada || Number(String(session.matchId).replace(/^j/i, ''));
+    const suffix = jornada ? ` · J${jornada}` : '';
+    const queue = (key, at, title, body, data) => notices.push({ key, at, title, body: body + suffix, data });
+
+    for (const phase of [1, 2]) {
+      const start = session.phaseStartedAt[phase];
+      const end = session.phaseEndedAt[phase];
+      const part = phase === 1 ? 'primera' : 'segunda';
+      if (start && !old.phaseStartedAt?.[phase]) {
+        queue(`half:${phase}:start`, start, `Empieza la ${part} parte · Carniceros FC`, session.rival,
+          { type: 'half_started', phase });
+      }
+      if (end && !old.phaseEndedAt?.[phase]) {
+        queue(`half:${phase}:end`, end, phase === 1 ? 'Descanso · Carniceros FC' : 'Final del partido · Carniceros FC',
+          `${teamName} ${score(goals)} ${session.rival}`, { type: phase === 1 ? 'half_ended' : 'match_fulltime', phase });
+      }
+    }
+
+    for (const field of ['events', 'actions']) {
+      const isGoal = field === 'events';
+      const items = session[field];
+      const previous = old[field] || {};
+      const kind = isGoal ? 'goal' : 'match_action';
+      const describe = (event, type) => isGoal
+        ? eventMessage(event, goals, session.rival, type)
+        : actionMessage(event, type, session.rival);
+      for (const [id, event] of Object.entries(items)) {
+        const priorEvent = previous[id];
+        const revision = Number(event.revision || 0);
+        if (priorEvent && revision <= Number(priorEvent.revision || 0)) continue;
+        const type = event.status === 'cancelled' && priorEvent?.status !== 'cancelled' ? 'cancelled' : priorEvent ? 'corrected' : 'new';
+        const [title, body] = describe(event, type);
+        queue(`${kind}:${id}:${revision}:${type}`, event.updatedAt || session.updatedAt, title, body,
+          { type: type === 'new' ? kind : `${kind}_${type}`, eventId: id, revision });
+      }
+      for (const [id, event] of Object.entries(previous)) {
+        if (items[id]) continue;
+        const [title, body] = describe(event, 'deleted');
+        queue(`${kind}:${id}:${event.revision}:deleted`, session.updatedAt, title, body,
+          { type: `${kind}_deleted`, eventId: id });
+      }
+    }
+
+    for (const notice of notices.sort((a, b) => a.at - b.at)) {
+      if (notice.at < now - 2 * 60 * 60 * 1000) continue;
+      await deliver(`${sessionId}:${notice.key}`, liveTopic, notice.title, notice.body,
+        { matchId: session.matchId, ...notice.data });
     }
   }
 }
@@ -111,7 +175,7 @@ function projectSeason(season = {}) {
   };
 }
 
-async function notifySeasonChanges(previous, current) {
+async function notifySeasonChanges(previous, current, deliver) {
   if (!previous) return;
   const results = [];
   for (const [id, match] of Object.entries(current.matches)) {
@@ -165,7 +229,9 @@ async function notifySeasonChanges(previous, current) {
     return (old.goals !== item.goals || old.assists !== item.assists) && (item.goals || item.assists);
   });
   if (changedStat) results.push({ title: 'Acta actualizada', body: 'Se han corregido goles o asistencias de un partido.', data: { type: 'stat_corrected' } });
-  for (const item of results.slice(0, 5)) await send('carniceros_competition', item.title, item.body, item.data);
+  for (const item of results.slice(0, 5)) {
+    await deliver(`season:${item.title}:${item.body}`, 'carniceros_competition', item.title, item.body, item.data);
+  }
 }
 
 function compareVersions(left, right) {
@@ -178,21 +244,35 @@ function compareVersions(left, right) {
   return 0;
 }
 
-async function checkExternalUpdates(state, initialized) {
-  const [otaResponse, ckanResponse] = await Promise.all([
-    fetch(`${otaUrl}?t=${Date.now()}`, { cache: 'no-store' }),
-    fetch(ckanUrl, { cache: 'no-store' }),
+async function readExternalJson(url) {
+  try {
+    const response = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(10000) });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    return await response.json();
+  } catch (error) {
+    console.warn(`External source unavailable (${new URL(url).hostname}): ${error.message}`);
+    return null;
+  }
+}
+
+async function checkExternalUpdates(state, initialized, deliver) {
+  const [manifest, payload] = await Promise.all([
+    readExternalJson(`${otaUrl}?t=${Date.now()}`),
+    readExternalJson(ckanUrl),
   ]);
-  const next = { ...state };
-  if (otaResponse.ok) {
-    const manifest = await otaResponse.json();
+  const next = {
+    appVersion: state.appVersion,
+    nativeVersionCode: state.nativeVersionCode,
+    officialModified: state.officialModified,
+  };
+  if (manifest) {
     if (manifest.version) {
       const oldCode = Number(state.nativeVersionCode || 0);
       const nextCode = Number(manifest.nativeVersionCode || 0);
       const isNew = initialized && state.appVersion && (compareVersions(manifest.version, state.appVersion) > 0 || nextCode > oldCode);
       if (isNew) {
         const apk = nextCode > oldCode;
-        await send('carniceros_app', apk ? 'Nueva actualización de Carniceros FC' : 'La app tiene una nueva versión',
+        await deliver(`app:${manifest.version}:${nextCode}`, 'carniceros_app', apk ? 'Nueva actualización de Carniceros FC' : 'La app tiene una nueva versión',
           apk ? `Ya está disponible la versión ${manifest.nativeVersionName || manifest.version}. Abre la app para actualizar.` : `Ya está disponible la versión ${manifest.version}. Abre la app para actualizar.`,
           { type: 'app_update', version: manifest.version, nativeVersionCode: nextCode });
       }
@@ -200,12 +280,11 @@ async function checkExternalUpdates(state, initialized) {
       next.nativeVersionCode = nextCode;
     }
   }
-  if (ckanResponse.ok) {
-    const payload = await ckanResponse.json();
+  if (payload) {
     const modified = String(payload?.result?.modified || '');
     if (modified) {
       if (initialized && state.officialModified && state.officialModified !== modified) {
-        await send('carniceros_competition', 'Novedades de la competición', 'El Ayuntamiento ha actualizado calendario, resultados o clasificación. Abre la app para sincronizar los datos.', { type: 'official_competition' });
+        await deliver(`official:${modified}`, 'carniceros_competition', 'Novedades de la competición', 'El Ayuntamiento ha actualizado calendario, resultados o clasificación. Abre la app para sincronizar los datos.', { type: 'official_competition' });
       }
       next.officialModified = modified;
     }
@@ -214,40 +293,56 @@ async function checkExternalUpdates(state, initialized) {
 }
 
 async function main() {
+  if (process.argv.includes('--validate-fcm')) {
+    await send('carniceros_diagnostic', 'Comprobación de Carniceros FC', 'Validación de acceso a FCM', {}, { validateOnly: true });
+    console.log('FCM accepted the validation request. No notification was delivered.');
+    return;
+  }
+
   let state = {};
   try {
     state = JSON.parse(await fs.readFile(stateFilePath, 'utf8'));
   } catch (error) {
     if (error.code !== 'ENOENT') throw error;
   }
-  const deletionCutoff = Date.now() - 30 * 24 * 60 * 60 * 1000;
-  const [activeSessions, recentSessions, seasonSnapshot] = await Promise.all([
-    db.collection(liveCollection).where('status', 'in', ['ready', 'live', 'paused', 'halftime', 'fulltime']).limit(400).get(),
-    db.collection(liveCollection).where('updatedAt', '>=', deletionCutoff).limit(400).get(),
+  const now = Date.now();
+  const [recentSessions, seasonSnapshot] = await Promise.all([
+    db.collection(liveCollection).where('updatedAt', '>=', now - 24 * 60 * 60 * 1000)
+      .orderBy('updatedAt', 'desc').limit(100).get(),
     db.doc(seasonPath).get(),
   ]);
-  const sessionDocs = new Map([...activeSessions.docs, ...recentSessions.docs].map((item) => [item.id, item]));
-  const liveDocs = [...sessionDocs.values()];
+  const liveDocs = recentSessions.docs;
   const initialized = Boolean(state.workerInitialized);
-  const previousLive = state.live || {};
-  const currentLiveData = projectLive(liveDocs.map((item) => ({ ...item.data(), sessionId: item.id })));
-  const currentLive = JSON.parse(JSON.stringify(currentLiveData));
+  const currentLive = projectLive(liveDocs.map((item) => ({ ...item.data(), sessionId: item.id })));
   const season = JSON.parse(JSON.stringify(projectSeason(seasonSnapshot.data() || {})));
   const previousSeason = safeJSON(state.seasonSnapshot);
 
-  await notifyLiveChanges(previousLive, currentLive, initialized, deletionCutoff);
-  await notifySeasonChanges(previousSeason, season);
-  const external = await checkExternalUpdates(state, initialized);
+  const sent = Object.fromEntries(Object.entries(state.sent || {}).filter(([, time]) => time > now - 7 * 24 * 60 * 60 * 1000));
+  let deliveredCount = 0;
+  const deliver = async (key, topic, title, body, data) => {
+    if (Object.hasOwn(sent, key)) return;
+    await send(topic, title, body, data, { tag: key });
+    sent[key] = Date.now();
+    deliveredCount += 1;
+  };
+  let nextState = state;
+  try {
+    await notifyLiveChanges(state.live || {}, currentLive, initialized, deliver, now);
+    await notifySeasonChanges(previousSeason, season, (key, ...message) =>
+      deliver(`${state.workerCheckedAt || 0}:${key}`, ...message));
+    const external = await checkExternalUpdates(state, initialized, deliver);
+    nextState = {
+      ...external,
+      workerInitialized: true,
+      live: liveCheckpoint(currentLive),
+      seasonSnapshot: JSON.stringify(season),
+      workerCheckedAt: now,
+    };
+  } finally {
+    await fs.writeFile(stateFilePath, JSON.stringify({ ...nextState, sent }));
+  }
 
-  await fs.writeFile(stateFilePath, JSON.stringify({
-    workerInitialized: true,
-    live: currentLive,
-    seasonSnapshot: JSON.stringify(season),
-    ...external,
-    workerCheckedAt: Date.now(),
-  }));
-
-  console.log(`Notification poll completed: ${liveDocs.length} live or recent registrations; ${Object.keys(season.fixtures).length} league fixtures.`);
+  console.log(`Notification poll completed: ${liveDocs.length} recent registrations; ${Object.keys(season.fixtures).length} league fixtures; ${deliveredCount} sent.`);
 }
 
 main().catch((error) => {
