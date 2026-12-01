@@ -49,6 +49,8 @@ jobs:
       - name: Check data and send changed notifications
         if: github.event_name == 'schedule' || inputs.mode == 'poll'
         working-directory: notifications
+        env:
+          NOTIFY_LIVE_ON_GITHUB: ${{ vars.NOTIFY_LIVE_ON_GITHUB }}
         run: node worker.cjs
       - name: Validate FCM credentials without delivery
         if: github.event_name == 'workflow_dispatch' && inputs.mode == 'validate'

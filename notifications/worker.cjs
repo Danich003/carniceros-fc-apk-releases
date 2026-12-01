@@ -327,7 +327,8 @@ async function main() {
   };
   let nextState = state;
   try {
-    await notifyLiveChanges(state.live || {}, currentLive, initialized, deliver, now);
+    const sendLive = initialized && process.env.NOTIFY_LIVE_ON_GITHUB !== 'false';
+    await notifyLiveChanges(state.live || {}, currentLive, sendLive, deliver, now);
     await notifySeasonChanges(previousSeason, season, (key, ...message) =>
       deliver(`${state.workerCheckedAt || 0}:${key}`, ...message));
     const external = await checkExternalUpdates(state, initialized, deliver);
