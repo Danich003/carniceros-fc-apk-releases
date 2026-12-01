@@ -11,16 +11,30 @@ const ckanUrl = 'https://datos.madrid.es/api/3/action/package_show?id=211549-0-j
 const teamName = 'Carniceros FC';
 const halfDuration = 25 * 60 * 1000;
 const liveTopic = 'carniceros_live';
+const accents = {
+  team: '#B7242A',
+  positive: '#2E7D32',
+  red: '#C62828',
+  yellow: '#E0A100',
+  injury: '#C43A55',
+  correction: '#536471',
+  clock: '#E87332',
+  league: '#285BA8',
+};
 
 admin.initializeApp({ credential: admin.credential.applicationDefault(), projectId });
 const db = admin.firestore();
 
 async function send(topic, title, body, data = {}, { validateOnly = false, tag } = {}) {
+  const accentColor = data.accentColor || (topic === 'carniceros_competition' ? accents.league : accents.team);
   return admin.messaging().send({
     topic,
     notification: { title, body },
-    data: Object.fromEntries(Object.entries(data).map(([key, value]) => [key, String(value)])),
-    android: { priority: 'high', notification: { channelId: 'carniceros_avisos', sound: 'default', ...(tag ? { tag } : {}) } },
+    data: Object.fromEntries(Object.entries({ ...data, accentColor }).map(([key, value]) => [key, String(value)])),
+    android: {
+      priority: 'high',
+      notification: { channelId: 'carniceros_avisos', sound: 'default', color: accentColor, ...(tag ? { tag } : {}) },
+    },
   }, validateOnly);
 }
 
@@ -33,15 +47,30 @@ function score(events) {
   return `${active.filter((event) => event.side === 'for').length}–${active.filter((event) => event.side === 'against').length}`;
 }
 
+function details(...items) {
+  return items.filter(Boolean).join(' · ');
+}
+
+function minuteLabel(event) {
+  if (!event.minute) return '';
+  return event.phase === 2 ? `${event.minute}′ (2.ª)` : `${event.minute}′`;
+}
+
 function eventMessage(event, events, rival, type) {
   const isFor = event.side === 'for';
-  const scorer = event.scorerName || (isFor ? teamName : rival);
-  const at = `${event.minute || 0}′ · ${event.phase || 1}ª parte`;
-  const scoreText = `${teamName} ${score(events)} ${rival}`;
-  if (type === 'cancelled') return [`Gol anulado · ${isFor ? teamName : rival}`, `${scorer} · ${at} · ${scoreText}`];
-  if (type === 'deleted') return ['Acción eliminada · Partido corregido', `${scorer} · ${at} · ${scoreText}`];
-  if (type === 'corrected') return ['Acción corregida · Partido en directo', `${scorer}${event.assistName ? ` · Asiste ${event.assistName}` : ''} · ${at} · ${scoreText}`];
-  return [isFor ? '¡GOOOL! · Carniceros FC' : `Gol de ${rival}`, `${scorer}${event.assistName ? ` · Asiste ${event.assistName}` : ''} · ${at} · ${scoreText}`];
+  const title = {
+    cancelled: '↩ Gol anulado',
+    deleted: '↩ Gol eliminado',
+    corrected: '✏️ Gol corregido',
+    new: isFor ? '⚽ Gol' : `⚽ Gol ${rival === 'el rival' ? 'del rival' : 'de ' + rival}`,
+  }[type];
+  const subject = type === 'new' && !isFor ? '' : event.scorerName;
+  const assist = event.assistName && ['new', 'corrected'].includes(type) ? `Asiste ${event.assistName}` : '';
+  return [
+    details(title, subject),
+    details(minuteLabel(event), `Carniceros ${score(events)} ${rival}`, assist),
+    type === 'new' ? (isFor ? accents.positive : accents.red) : accents.correction,
+  ];
 }
 
 function projectLive(sessions) {
@@ -70,12 +99,15 @@ function liveCheckpoint(current) {
 }
 
 function actionMessage(action, type, rival) {
-  const label = { yellow_card: 'Tarjeta amarilla', red_card: 'Tarjeta roja', injury: 'Retirada por lesión' }[action.type] || 'Acción';
-  const prefix = { cancelled: 'Acción anulada', corrected: 'Acción corregida', deleted: 'Acción eliminada' }[type];
-  return [
-    prefix ? `${prefix} · ${label}` : `${label} · ${teamName}`,
-    [action.playerName, `${action.minute || 0}′ · ${action.phase || 1}ª parte`, rival].filter(Boolean).join(' · '),
-  ];
+  const [icon, label, color] = {
+    yellow_card: ['🟨', 'Amarilla', accents.yellow],
+    red_card: ['🟥', 'Roja', accents.red],
+    injury: ['🩹', 'Lesión', accents.injury],
+  }[action.type] || ['', 'Acción', accents.correction];
+  const prefix = { cancelled: '↩ Acción anulada', corrected: '✏️ Acción corregida', deleted: '↩ Acción eliminada' }[type];
+  const actionTitle = [icon, label].filter(Boolean).join(' ');
+  if (!prefix) return [details(actionTitle, action.playerName), details(minuteLabel(action), `vs. ${rival}`), color];
+  return [prefix, details(actionTitle, action.playerName, minuteLabel(action)), accents.correction];
 }
 
 function markHalfDeadlines(session, old, now) {
@@ -103,21 +135,19 @@ async function notifyLiveChanges(prior, current, initialized, deliver, now) {
 
     const notices = [];
     const goals = Object.values(session.events);
-    const jornada = session.jornada || Number(String(session.matchId).replace(/^j/i, ''));
-    const suffix = jornada ? ` · J${jornada}` : '';
-    const queue = (key, at, title, body, data) => notices.push({ key, at, title, body: body + suffix, data });
+    const queue = (key, at, title, body, data) => notices.push({ key, at, title, body, data });
 
     for (const phase of [1, 2]) {
       const start = session.phaseStartedAt[phase];
       const end = session.phaseEndedAt[phase];
-      const part = phase === 1 ? 'primera' : 'segunda';
       if (start && !old.phaseStartedAt?.[phase]) {
-        queue(`half:${phase}:start`, start, `Empieza la ${part} parte · Carniceros FC`, session.rival,
-          { type: 'half_started', phase });
+        queue(`half:${phase}:start`, start, phase === 1 ? '▶️ Empieza el partido' : '▶️ Empieza la 2.ª parte',
+          phase === 1 ? `vs. ${session.rival}` : `Carniceros ${score(goals)} ${session.rival}`,
+          { type: 'half_started', phase, accentColor: accents.clock });
       }
       if (end && !old.phaseEndedAt?.[phase]) {
-        queue(`half:${phase}:end`, end, phase === 1 ? 'Descanso · Carniceros FC' : 'Final del partido · Carniceros FC',
-          `${teamName} ${score(goals)} ${session.rival}`, { type: phase === 1 ? 'half_ended' : 'match_fulltime', phase });
+        queue(`half:${phase}:end`, end, phase === 1 ? '⏸️ Descanso' : '🏁 Final del partido',
+          `Carniceros ${score(goals)} ${session.rival}`, { type: phase === 1 ? 'half_ended' : 'match_fulltime', phase, accentColor: accents.clock });
       }
     }
 
@@ -134,15 +164,15 @@ async function notifyLiveChanges(prior, current, initialized, deliver, now) {
         const revision = Number(event.revision || 0);
         if (priorEvent && revision <= Number(priorEvent.revision || 0)) continue;
         const type = event.status === 'cancelled' && priorEvent?.status !== 'cancelled' ? 'cancelled' : priorEvent ? 'corrected' : 'new';
-        const [title, body] = describe(event, type);
+        const [title, body, accentColor] = describe(event, type);
         queue(`${kind}:${id}:${revision}:${type}`, event.updatedAt || session.updatedAt, title, body,
-          { type: type === 'new' ? kind : `${kind}_${type}`, eventId: id, revision });
+          { type: type === 'new' ? kind : `${kind}_${type}`, eventId: id, revision, accentColor });
       }
       for (const [id, event] of Object.entries(previous)) {
         if (items[id]) continue;
-        const [title, body] = describe(event, 'deleted');
+        const [title, body, accentColor] = describe(event, 'deleted');
         queue(`${kind}:${id}:${event.revision}:deleted`, session.updatedAt, title, body,
-          { type: `${kind}_deleted`, eventId: id });
+          { type: `${kind}_deleted`, eventId: id, accentColor });
       }
     }
 
@@ -175,6 +205,64 @@ function projectSeason(season = {}) {
   };
 }
 
+function scheduleCopy(previous, current, matchLabel, isClubMatch) {
+  const dateChanged = previous?.date !== current.date || previous?.time !== current.time;
+  const fieldNumberChanged = isClubMatch && previous?.fieldNumber !== current.fieldNumber;
+  const fieldChanged = isClubMatch
+    ? ['location', 'fieldNumber', 'venueKey'].some((field) => previous?.[field] !== current[field])
+    : previous?.field !== current.field;
+  const kitChanged = isClubMatch && previous?.kit !== current.kit;
+  const date = String(current.date || '').trim().replace(/^(\d{1,2}\/\d{1,2})\/\d{4}$/, '$1');
+  const time = String(current.time || '').trim().replace(/^(\d{1,2}:\d{2}):\d{2}$/, '$1');
+  const location = String((isClubMatch ? current.location : current.field) || '').trim().replace(/\s*·\s*EXT$/i, '');
+  const fieldNumber = isClubMatch ? String(current.fieldNumber || '').trim() : '';
+  const where = fieldChanged && (fieldNumberChanged && fieldNumber
+    ? details(location.replace(/(?:^|\s*·\s*|\s+)(?:campo\s+\d+\w*|f7\s*:\s*\d+\w*)$/i, ''), fieldNumber)
+    : location || fieldNumber);
+  const when = dateChanged && [date, time].filter(Boolean).join(' a las ');
+  const kit = kitChanged && current.kit && `Camiseta ${String(current.kit).trim().toLowerCase()}`;
+  const changes = [when, where, kit].filter(Boolean);
+
+  const previousStatus = String(previous?.estado || '').trim().toUpperCase();
+  const status = String(current.estado || '').trim().toUpperCase();
+  if (previousStatus !== status) {
+    if (['A', 'APLAZADO'].includes(status)) return { title: '⏳ Partido aplazado', body: matchLabel };
+    if (['S', 'SUSPENDIDO'].includes(status)) return { title: '⛔ Partido suspendido', body: matchLabel };
+    if (['CANCELADO', 'ANULADO'].includes(status)) return { title: '⛔ Partido cancelado', body: matchLabel };
+    if (['A', 'APLAZADO', 'S', 'SUSPENDIDO'].includes(previousStatus) && ['R', 'PROGRAMADO'].includes(status)) {
+      return { title: '📅 Partido reprogramado', body: details(matchLabel, ...changes) };
+    }
+  }
+
+  let title = '📅 Calendario actualizado';
+  if (changes.length === 1) {
+    if (when) title = '📅 Nuevo horario';
+    if (where) title = '📍 Cambio de campo';
+    if (kit) title = '👕 Cambio de equipación';
+  }
+  return { title, body: details(matchLabel, ...changes) };
+}
+
+function rosterCopy(previous, current) {
+  const oldPlayers = new Map(previous.map((player) => [player.id, player]));
+  const newPlayers = new Map(current.map((player) => [player.id, player]));
+  const additions = current.filter((player) => !oldPlayers.has(player.id));
+  const departures = previous.filter((player) => !newPlayers.has(player.id));
+  const edits = current.filter((player) => oldPlayers.has(player.id) &&
+    JSON.stringify(oldPlayers.get(player.id)) !== JSON.stringify(player));
+
+  if (additions.length + departures.length + edits.length === 1) {
+    if (additions[0]?.displayName) return `Alta · ${additions[0].displayName}`;
+    if (departures[0]?.displayName) return `Baja · ${departures[0].displayName}`;
+    if (edits[0]?.displayName) return `Ficha de ${edits[0].displayName}`;
+  }
+  return details(
+    additions.length && `${additions.length} ${additions.length === 1 ? 'alta' : 'altas'}`,
+    departures.length && `${departures.length} ${departures.length === 1 ? 'baja' : 'bajas'}`,
+    edits.length && `${edits.length} ${edits.length === 1 ? 'ficha editada' : 'fichas editadas'}`,
+  ) || 'Consulta la plantilla en Equipo.';
+}
+
 async function notifySeasonChanges(previous, current, deliver) {
   if (!previous) return;
   const results = [];
@@ -183,16 +271,22 @@ async function notifySeasonChanges(previous, current, deliver) {
     if (!old) continue;
     const scoreChanged = match.carnicerosScore != null && match.rivalScore != null
       && (old.carnicerosScore !== match.carnicerosScore || old.rivalScore !== match.rivalScore);
-    if (scoreChanged) results.push({
-      title: old.carnicerosScore == null ? 'Resultado final · Carniceros FC' : 'Resultado corregido · Carniceros FC',
-      body: `Carniceros FC ${match.carnicerosScore}–${match.rivalScore} ${match.rival} · Jornada ${match.jornada}`,
-      data: { type: old.carnicerosScore == null ? 'result' : 'result_corrected', matchId: id },
-    });
+    if (scoreChanged) {
+      const corrected = old.carnicerosScore != null;
+      const scoreline = `${match.carnicerosScore}–${match.rivalScore}`;
+      const accentColor = corrected ? accents.correction
+        : match.carnicerosScore > match.rivalScore ? accents.positive
+          : match.carnicerosScore < match.rivalScore ? accents.red : accents.league;
+      results.push({
+        title: corrected ? `✏️ Marcador corregido · ${scoreline}` : `🏁 Final · ${scoreline}`,
+        body: `vs. ${match.rival}`,
+        data: { type: corrected ? 'result_corrected' : 'result', matchId: id, accentColor },
+      });
+    }
     const scheduleChanged = ['date', 'time', 'estado', 'home', 'fieldNumber', 'location', 'venueKey', 'kit', 'rivalKit', 'observaciones']
       .some((field) => old[field] !== match[field]);
     if (scheduleChanged) results.push({
-      title: `Partido actualizado · Jornada ${match.jornada}`,
-      body: `${match.home ? 'En casa' : 'Fuera'} · ${match.rival} · ${match.date || ''} ${match.time || ''} · ${match.location || ''}`.trim(),
+      ...scheduleCopy(old, match, `vs. ${match.rival}`, true),
       data: { type: 'match_schedule', matchId: id },
     });
   }
@@ -204,33 +298,54 @@ async function notifySeasonChanges(previous, current, deliver) {
     const oldHasResult = old.homeScore != null && old.awayScore != null;
     if (hasResult && (!oldHasResult || old.homeScore !== fixture.homeScore || old.awayScore !== fixture.awayScore)) {
       results.push({
-        title: oldHasResult ? 'Resultado corregido · Liga' : `Resultado de la jornada ${fixture.jornada}`,
+        title: oldHasResult ? '✏️ Resultado corregido' : '🏁 Resultado de liga',
         body: `${fixture.homeTeam} ${fixture.homeScore}–${fixture.awayScore} ${fixture.awayTeam}`,
-        data: { type: oldHasResult ? 'result_corrected' : 'league_result', jornada: fixture.jornada, fixtureId: id },
+        data: {
+          type: oldHasResult ? 'result_corrected' : 'league_result',
+          jornada: fixture.jornada,
+          fixtureId: id,
+          accentColor: oldHasResult ? accents.correction : accents.league,
+        },
       });
     }
     const scheduleChanged = ['date', 'time', 'field', 'estado'].some((field) => old[field] !== fixture[field]);
     if (scheduleChanged) results.push({
-      title: `Calendario actualizado · Jornada ${fixture.jornada}`,
-      body: `${fixture.homeTeam} – ${fixture.awayTeam} · ${fixture.date || ''} ${fixture.time || ''} · ${fixture.field || ''}`.trim(),
+      ...scheduleCopy(old, fixture, `${fixture.homeTeam} – ${fixture.awayTeam}`, false),
       data: { type: 'fixture', jornada: fixture.jornada, fixtureId: id },
     });
   }
 
   if (previous.players?.length && JSON.stringify(previous.players) !== JSON.stringify(current.players)) {
-    results.push({ title: 'Plantilla actualizada', body: 'La plantilla de Carniceros FC ha cambiado.', data: { type: 'roster' } });
+    results.push({
+      title: '👥 Cambios en la plantilla',
+      body: rosterCopy(previous.players, current.players),
+      data: { type: 'roster', accentColor: accents.team },
+    });
   }
   if (previous.competitionInfo && JSON.stringify(previous.competitionInfo) !== JSON.stringify(current.competitionInfo)) {
-    results.push({ title: 'Información de la competición actualizada', body: 'Hay nuevos datos municipales. Abre la app para consultarlos.', data: { type: 'competition_info' } });
+    results.push({
+      title: '📋 Ficha de la liga actualizada',
+      body: details(current.competitionInfo?.district, current.competitionInfo?.groupCode && `Grupo ${current.competitionInfo.groupCode}`) || 'Liga municipal de Madrid',
+      data: { type: 'competition_info' },
+    });
   }
   const changedStat = Object.keys(current.stats).find((key) => {
     const old = previous.stats?.[key] || { goals: 0, assists: 0 };
     const item = current.stats[key];
     return (old.goals !== item.goals || old.assists !== item.assists) && (item.goals || item.assists);
   });
-  if (changedStat) results.push({ title: 'Acta actualizada', body: 'Se han corregido goles o asistencias de un partido.', data: { type: 'stat_corrected' } });
+  if (changedStat) {
+    const matchId = changedStat.slice(0, changedStat.lastIndexOf('_'));
+    const rival = current.matches[matchId]?.rival;
+    results.push({
+      title: '✏️ Acta actualizada',
+      body: details(rival && `vs. ${rival}`, 'Goles y asistencias'),
+      data: { type: 'stat_corrected', accentColor: accents.correction },
+    });
+  }
   for (const item of results.slice(0, 5)) {
-    await deliver(`season:${item.title}:${item.body}`, 'carniceros_competition', item.title, item.body, item.data);
+    const { type, matchId, fixtureId } = item.data;
+    await deliver(`season:${type}:${matchId || fixtureId || ''}:${item.title}:${item.body}`, 'carniceros_competition', item.title, item.body, item.data);
   }
 }
 
@@ -272,8 +387,9 @@ async function checkExternalUpdates(state, initialized, deliver) {
       const isNew = initialized && state.appVersion && (compareVersions(manifest.version, state.appVersion) > 0 || nextCode > oldCode);
       if (isNew) {
         const apk = nextCode > oldCode;
-        await deliver(`app:${manifest.version}:${nextCode}`, 'carniceros_app', apk ? 'Nueva actualización de Carniceros FC' : 'La app tiene una nueva versión',
-          apk ? `Ya está disponible la versión ${manifest.nativeVersionName || manifest.version}. Abre la app para actualizar.` : `Ya está disponible la versión ${manifest.version}. Abre la app para actualizar.`,
+        const version = apk ? manifest.nativeVersionName || manifest.version : manifest.version;
+        await deliver(`app:${manifest.version}:${nextCode}`, 'carniceros_app', `⬆️ Versión ${version} disponible`,
+          'Abre la app para actualizar.',
           { type: 'app_update', version: manifest.version, nativeVersionCode: nextCode });
       }
       next.appVersion = manifest.version;
@@ -284,7 +400,8 @@ async function checkExternalUpdates(state, initialized, deliver) {
     const modified = String(payload?.result?.modified || '');
     if (modified) {
       if (initialized && state.officialModified && state.officialModified !== modified) {
-        await deliver(`official:${modified}`, 'carniceros_competition', 'Novedades de la competición', 'El Ayuntamiento ha actualizado calendario, resultados o clasificación. Abre la app para sincronizar los datos.', { type: 'official_competition' });
+        await deliver(`official:${modified}`, 'carniceros_competition', '📊 Datos oficiales de la liga',
+          'Consulta resultados, clasificación y calendario.', { type: 'official_competition' });
       }
       next.officialModified = modified;
     }
